@@ -5,7 +5,12 @@ import random
 import string
 import subprocess
 import base64
+import uuid
 import requests
+try:
+    import yt_dlp
+except:
+    yt_dlp = None
 from flask import Flask, request, jsonify
 from urllib.parse import quote
 
@@ -251,127 +256,182 @@ def get_ig_info(username):
         print("IG error:", e)
     return None
 
-# ---------- Downloader ----------
+# ---------- Downloader - FIXED for Vercel ----------
 
 def get_cookies_path():
-    # If you set COOKIES_B64 in Vercel env (base64 of cookies.txt), we go use am for IG/FB
     b64 = os.environ.get("COOKIES_B64", "")
     raw = os.environ.get("COOKIES_TXT", "")
     if b64:
         try:
             data = base64.b64decode(b64)
-            p = "/tmp/cookies.txt"
-            with open(p, "wb") as f:
+            pth = "/tmp/cookies.txt"
+            with open(pth, "wb") as f:
                 f.write(data)
-            return p
+            return pth
         except:
             pass
     if raw:
-        p = "/tmp/cookies.txt"
-        with open(p, "w") as f:
+        pth = "/tmp/cookies.txt"
+        with open(pth, "w") as f:
             f.write(raw)
-        return p
+        return pth
     if os.path.exists("/tmp/cookies.txt"):
         return "/tmp/cookies.txt"
     return None
 
-def get_media_info(page_url, flat=False):
+def try_cobalt(url):
+    # Fallback: Cobalt API - works for TikTok, IG, YT, FB, X
     try:
-        cmd = ["yt-dlp", "-j", "--no-warnings", "--socket-timeout", "10"]
-        if flat:
-            cmd += ["--flat-playlist"]
-        else:
-            cmd += ["--no-playlist"]
-        cookies = get_cookies_path()
-        if cookies:
-            cmd += ["--cookies", cookies]
-        cmd.append(page_url)
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
-        if out.returncode != 0 or not out.stdout.strip():
-            return None
-        # For playlist flat, first line is playlist, need handle multiple lines
-        lines = [l for l in out.stdout.strip().split("\n") if l.strip().startswith("{")]
-        if not lines:
-            return None
-        if flat:
-            return [json.loads(l) for l in lines[:6]]
-        return json.loads(lines[0])
+        r = requests.post("https://api.cobalt.tools/api/json", json={"url": url}, headers={"Accept": "application/json", "Content-Type": "application/json"}, timeout=15)
+        j = r.json()
+        if j.get("url"):
+            return j.get("url"), j.get("filename", "video")
+        if j.get("status") == "redirect":
+            return j.get("url"), "video"
     except Exception as e:
-        print("yt-dlp error:", e)
+        print("cobalt error:", e)
+    return None, None
+
+def download_with_ytdlp(url, quality="best", is_audio=False):
+    """Download to /tmp and return (filepath, title, error)"""
+    if yt_dlp is None:
+        return None, None, "yt_dlp library not installed on Vercel"
+    uid = uuid.uuid4().hex[:8]
+    outtmpl = f"/tmp/{uid}.%(ext)s"
+    if is_audio:
+        fmt = "bestaudio/best"
+    else:
+        if quality == "360":
+            fmt = "best[height<=360][ext=mp4]/best[height<=360]/best"
+        elif quality == "480":
+            fmt = "best[height<=480][ext=mp4]/best[height<=480]/best"
+        elif quality == "720":
+            fmt = "best[height<=720][ext=mp4]/best[height<=720]/best"
+        elif quality == "1080":
+            fmt = "best[height<=1080][ext=mp4]/best[height<=1080]/best"
+        else:
+            fmt = "best[ext=mp4]/best"
+    ydl_opts = {
+        "outtmpl": outtmpl,
+        "format": fmt,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "max_filesize": 45*1024*1024,
+        "socket_timeout": 20,
+        "retries": 1,
+        "merge_output_format": "mp4",
+        "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
+    }
+    cookies = get_cookies_path()
+    if cookies:
+        ydl_opts["cookiefile"] = cookies
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if not info:
+                return None, None, "No info returned"
+            title = info.get("title", "Video")[:80]
+            # Find downloaded file
+            # prepare_filename gives expected name
+            try:
+                fname = ydl.prepare_filename(info)
+                if os.path.exists(fname):
+                    return fname, title, None
+            except:
+                pass
+            # Search /tmp for uid
+            for f in os.listdir("/tmp"):
+                if f.startswith(uid):
+                    return f"/tmp/{f}", title, None
+            # If info has entries (playlist), take first
+            if "entries" in info and info["entries"]:
+                first = info["entries"][0]
+                fname = ydl.prepare_filename(first)
+                if os.path.exists(fname):
+                    return fname, first.get("title", title), None
+            return None, title, "File not found after download - maybe too big or blocked"
+    except Exception as e:
+        err = str(e)
+        print("yt-dlp download error:", err)
+        # Clean error for user
+        if "Private" in err or "login" in err.lower():
+            return None, None, "Private / login needed. Add COOKIES_B64 for IG/FB."
+        if "Too large" in err or "File is larger" in err:
+            return None, None, "File too big for Telegram (45MB limit). Try /dl360 for lower quality."
+        if "Unsupported URL" in err:
+            return None, None, "Unsupported URL. Try TikTok / IG Reel / YouTube link."
+        return None, None, err[:200]
+
+def send_video_file(chat_id, file_path, caption=""):
+    try:
+        size = os.path.getsize(file_path)
+        print(f"Uploading video {file_path} size {size}")
+        with open(file_path, "rb") as f:
+            files = {"video": (os.path.basename(file_path), f, "video/mp4")}
+            data = {"chat_id": chat_id, "caption": caption, "supports_streaming": "true", "parse_mode": "HTML"}
+            r = requests.post(f"{API}/sendVideo", data=data, files=files, timeout=60)
+            print("sendVideo status:", r.status_code)
+            return r.json()
+    except Exception as e:
+        print("sendVideo file error:", e)
         return None
 
-def pick_video_by_quality(data, quality="best"):
-    if data.get("url") and data.get("ext") in ["mp4", "mov", "webm", "mkv"]:
-        return data["url"], data.get("title", "Video")
-    formats = data.get("formats", [])
-    cands = []
-    for f in formats:
-        if f.get("vcodec") == "none":
-            continue
-        if f.get("ext") not in ["mp4", "webm"]:
-            continue
-        size = f.get("filesize") or f.get("filesize_approx") or 0
-        if size and size > 48 * 1024 * 1024:
-            continue
-        h = f.get("height") or 0
-        cands.append((h, f))
-    if not cands:
-        return None, data.get("title", "Video")
-    cands.sort(key=lambda x: x[0])
-    if quality == "best":
-        return cands[-1][1].get("url"), data.get("title", "Video")
-    target = {"360": 360, "480": 480, "720": 720, "1080": 1080}.get(str(quality), 720)
-    # closest to target
-    best = min(cands, key=lambda x: abs(x[0] - target))
-    return best[1].get("url"), data.get("title", "Video")
-
-def pick_audio(data):
-    if data.get("url") and data.get("acodec") != "none":
-        return data["url"], data.get("title", "Audio")
-    formats = data.get("formats", [])
-    cands = [f for f in formats if f.get("acodec") != "none" and f.get("vcodec") == "none" and f.get("url")]
-    if not cands:
-        cands = [f for f in formats if f.get("acodec") != "none" and f.get("url")]
-    if not cands:
-        return None, data.get("title", "Audio")
-    cands.sort(key=lambda f: f.get("abr") or 0)
-    return cands[-1].get("url"), data.get("title", "Audio")
+def send_audio_file(chat_id, file_path, caption=""):
+    try:
+        with open(file_path, "rb") as f:
+            files = {"audio": (os.path.basename(file_path), f)}
+            data = {"chat_id": chat_id, "caption": caption, "parse_mode": "HTML"}
+            r = requests.post(f"{API}/sendAudio", data=data, files=files, timeout=60)
+            return r.json()
+    except Exception as e:
+        print("sendAudio file error:", e)
+        return None
 
 def do_download(chat_id, url, quality="best", is_audio=False, is_premium=False):
     db.inc("downloads")
-    send_message(chat_id, "⏳ Downloading... If video too big, I go send direct link.")
-    # Playlist detection
-    if "playlist" in url or "list=" in url:
-        items = get_media_info(url, flat=True)
-        if items and isinstance(items, list) and len(items) > 1:
-            txt = "<b>📋 Playlist found:</b>\n"
-            for i, it in enumerate(items[:5], 1):
-                txt += f"{i}. {it.get('title', 'Video')[:60]}\n/link: {it.get('url', '')}\n"
-            txt += "\nSend single video link to download one, or /dl the playlist link again for first video."
-            send_message(chat_id, txt)
-            return
-    data = get_media_info(url)
-    if not data:
-        send_message(chat_id, "❌ Could not download. Make sure link is public. For IG/FB private, need cookies. Set COOKIES_B64 in Vercel. Try another public link.")
-        return
-    title = (data.get("title", "Download") or "Download")[:80]
-    if is_audio:
-        au, _ = pick_audio(data)
-        if au:
-            send_audio_url(chat_id, au, title)
-        else:
-            send_message(chat_id, "Could not get audio.")
-    else:
-        if data.get("ext") in ["jpg", "png", "webp"] and data.get("url"):
-            send_photo_url(chat_id, data["url"], title)
-            return
-        vu, _ = pick_video_by_quality(data, quality)
-        if vu:
-            res = send_video_url(chat_id, vu, title)
+    send_message(chat_id, "⏳ Downloading... I dey download file now, give me small time (Vercel fit take 10-20s).")
+    # Try yt-dlp file download first - most reliable
+    fpath, title, err = download_with_ytdlp(url, quality=quality, is_audio=is_audio)
+    if fpath and os.path.exists(fpath):
+        if is_audio:
+            res = send_audio_file(chat_id, fpath, title)
             if not res or not res.get("ok"):
-                send_message(chat_id, f"Video too big for Telegram direct send (50MB limit). Here is direct link:\n{vu}")
+                # Fallback: try send as document
+                send_message(chat_id, f"Audio downloaded but Telegram reject am. File: {os.path.basename(fpath)}")
         else:
-            send_message(chat_id, "Could not find video under 48MB. Try shorter Reel/TikTok or /dl360 for lower quality.")
+            res = send_video_file(chat_id, fpath, title)
+            if not res or not res.get("ok"):
+                # If file is image, try photo
+                if fpath.lower().endswith((".jpg", ".png", ".webp", ".jpeg")):
+                    with open(fpath, "rb") as ff:
+                        files = {"photo": ff}
+                        data = {"chat_id": chat_id, "caption": title}
+                        requests.post(f"{API}/sendPhoto", data=data, files=files, timeout=30)
+                else:
+                    send_message(chat_id, f"Downloaded but Telegram could not send video. Error: {res.get('description') if res else 'unknown'} - Try /dl360 for smaller file.")
+        # Cleanup
+        try:
+            os.remove(fpath)
+        except:
+            pass
+        return
+    # yt-dlp failed, try Cobalt direct URL
+    print(f"yt-dlp failed, trying cobalt. Err: {err}")
+    c_url, c_name = try_cobalt(url)
+    if c_url:
+        send_message(chat_id, "yt-dlp fail, trying Cobalt backup...")
+        if is_audio:
+            res = send_audio_url(chat_id, c_url, title or "Audio")
+        else:
+            res = send_video_url(chat_id, c_url, title or "Video")
+        if res and res.get("ok"):
+            return
+        send_message(chat_id, f"Cobalt link (open to download):\n{c_url}")
+        return
+    # Both failed
+    send_message(chat_id, f"❌ Could not download.\nReason: {err or 'Unknown'}\n\nTry:\n1. Make sure link is public\n2. Try TikTok / YouTube Short / IG Reel (not private)\n3. For IG/FB, add COOKIES_B64 in Vercel\n4. Try /dl360 for smaller file\n5. Check Vercel Logs for 'yt-dlp download error'")
 
 # ---------- Handlers ----------
 
@@ -682,15 +742,8 @@ def handle_message(msg):
         if not url or not url.startswith("http"):
             send_message(chat_id, "Usage: /dl https://tiktok.com/...\nOr /mp3 https://youtube.com/...")
             return
-        # Quality picker if URL short enough to fit callback (64 bytes limit)
-        if not is_audio and len(url) < 48:
-            kb = {"inline_keyboard": [
-                [{"text": "360p", "callback_data": f"q360|{url}"}, {"text": "720p", "callback_data": f"q720|{url}"}],
-                [{"text": "1080p", "callback_data": f"q1080|{url}"}, {"text": "🎵 MP3", "callback_data": f"qaudio|{url}"}],
-                [{"text": "⬇️ Best Quality", "callback_data": f"qbest|{url}"}]
-            ]}
-            send_message(chat_id, f"Choose quality for:\n{url[:60]}", reply_markup=kb)
-            return
+        # FIXED: No callback picker - direct download, callback was breaking for long URLs (64 byte limit)
+        # Use /dl720, /dl360, /dl1080 for quality, /dl for best
         do_download(chat_id, url, quality="best", is_audio=is_audio, is_premium=db.is_premium(uid))
         return
 
