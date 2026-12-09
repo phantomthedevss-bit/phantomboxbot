@@ -69,3 +69,9 @@ apk - Search app
 id - Your ID
 info - Your profile
 stats - Bot stats
+
+
+## V2.2 Fix - TikTok Photo / Live Photo
+- TikTok photo posts are images, not video, yt-dlp forces mp4 so it fails. Fixed with TikWM API handler.
+- Live photo = image + .mov, now handled: sends video if live, else photo.
+- /dl now checks TikTok first via TikWM, then yt-dlp backup.
