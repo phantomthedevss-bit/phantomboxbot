@@ -292,6 +292,131 @@ def try_cobalt(url):
         print("cobalt error:", e)
     return None, None
 
+def download_bytes_to_tmp(url, name):
+    try:
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+        if r.status_code == 200:
+            path = f"/tmp/{name}"
+            with open(path, "wb") as f:
+                f.write(r.content)
+            return path
+    except Exception as e:
+        print("download bytes error:", e)
+    return None
+
+def send_photo_file(chat_id, file_path, caption=""):
+    try:
+        with open(file_path, "rb") as f:
+            files = {"photo": (os.path.basename(file_path), f, "image/jpeg")}
+            data = {"chat_id": chat_id, "caption": caption, "parse_mode": "HTML"}
+            r = requests.post(f"{API}/sendPhoto", data=data, files=files, timeout=30)
+            return r.json()
+    except Exception as e:
+        print("sendPhoto file error:", e)
+        return None
+
+def handle_tiktok(chat_id, url):
+    """TikTok special: handles video, photo slideshow, and live photo via TikWM API"""
+    try:
+        # TikWM API understands TikTok photo / live photo, yt-dlp does not
+        r = requests.get(f"https://tikwm.com/api/?url={quote(url)}", headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+        j = r.json()
+        if j.get("code") != 0 or not j.get("data"):
+            return False
+        data = j["data"]
+        title = data.get("title", "TikTok")[:80]
+        author = data.get("author", {}).get("nickname", "") if isinstance(data.get("author"), dict) else ""
+        caption = f"<b>{title}</b>\nBy: {author}" if author else f"<b>{title}</b>"
+
+        # 1. PHOTO SLIDESHOW / LIVE PHOTO - data.images exists
+        images = data.get("images", [])
+        if images and len(images) > 0:
+            print(f"TikTok photo post, {len(images)} images")
+            send_message(chat_id, f"🖼️ Photo post found ({len(images)} photos), downloading...")
+            # TikWM returns images as list of URLs, for live photo each image may have video version in same list or as dict
+            sent = 0
+            for i, img in enumerate(images[:10]):
+                # img can be string URL or dict with live_photo
+                img_url = None
+                live_url = None
+                if isinstance(img, dict):
+                    img_url = img.get("url") or img.get("image") or img.get("photo")
+                    live_url = img.get("live_photo") or img.get("video") or img.get("mp4")
+                else:
+                    img_url = img
+                # If live photo video exists, send video first
+                if live_url:
+                    # Live photo video is small .mov / .mp4
+                    fpath = download_bytes_to_tmp(live_url, f"tiktok_live_{i}.mp4")
+                    if fpath:
+                        res = send_video_file(chat_id, fpath, caption if i == 0 else "")
+                        try:
+                            os.remove(fpath)
+                        except:
+                            pass
+                        if res and res.get("ok"):
+                            sent += 1
+                            continue
+                # Else send image
+                if img_url:
+                    # If img_url ends with .mp4 / .mov, it's actually live photo video
+                    if img_url.endswith(".mp4") or img_url.endswith(".mov") or "live" in img_url.lower():
+                        fpath = download_bytes_to_tmp(img_url, f"tiktok_live_{i}.mp4")
+                        if fpath:
+                            res = send_video_file(chat_id, fpath, caption if i == 0 else "")
+                            try:
+                                os.remove(fpath)
+                            except:
+                                pass
+                            if res and res.get("ok"):
+                                sent += 1
+                                continue
+                    fpath = download_bytes_to_tmp(img_url, f"tiktok_photo_{i}.jpg")
+                    if fpath:
+                        res = send_photo_file(chat_id, fpath, caption if i == 0 else "")
+                        try:
+                            os.remove(fpath)
+                        except:
+                            pass
+                        if res and res.get("ok"):
+                            sent += 1
+            if sent > 0:
+                # Also send music if exists
+                if data.get("music"):
+                    try:
+                        m_url = data["music"]
+                        if isinstance(m_url, dict):
+                            m_url = m_url.get("play_url") or m_url.get("url")
+                        if m_url and isinstance(m_url, str) and m_url.startswith("http"):
+                            send_audio_url(chat_id, m_url, "TikTok Sound")
+                    except:
+                        pass
+                return True
+            return False
+
+        # 2. VIDEO - normal TikTok video
+        video_url = data.get("play") or data.get("wmplay") or data.get("hdplay")
+        if video_url:
+            print("TikTok video via TikWM")
+            fpath = download_bytes_to_tmp(video_url, "tiktok_video.mp4")
+            if fpath:
+                res = send_video_file(chat_id, fpath, caption)
+                try:
+                    os.remove(fpath)
+                except:
+                    pass
+                if res and res.get("ok"):
+                    return True
+            # Fallback to URL send
+            res = send_video_url(chat_id, video_url, caption)
+            if res and res.get("ok"):
+                return True
+            return True  # we tried, don't fallback to yt-dlp which will fail again
+        return False
+    except Exception as e:
+        print("TikTok handler error:", e)
+        return False
+
 def download_with_ytdlp(url, quality="best", is_audio=False):
     """Download to /tmp and return (filepath, title, error)"""
     if yt_dlp is None:
@@ -355,6 +480,26 @@ def download_with_ytdlp(url, quality="best", is_audio=False):
     except Exception as e:
         err = str(e)
         print("yt-dlp download error:", err)
+        # Fallback: try generic best (for photo posts from IG etc where no mp4)
+        if "format" in err.lower() or "not available" in err.lower():
+            try:
+                print("Retrying with generic best format for photo post")
+                ydl_opts2 = dict(ydl_opts)
+                ydl_opts2["format"] = "best"
+                with yt_dlp.YoutubeDL(ydl_opts2) as ydl2:
+                    info2 = ydl2.extract_info(url, download=True)
+                    title2 = info2.get("title", "Post")[:80]
+                    try:
+                        fname2 = ydl2.prepare_filename(info2)
+                        if os.path.exists(fname2):
+                            return fname2, title2, None
+                    except:
+                        pass
+                    for f in os.listdir("/tmp"):
+                        if f.startswith(uid):
+                            return f"/tmp/{f}", title2, None
+            except Exception as e2:
+                print("generic retry failed:", e2)
         # Clean error for user
         if "Private" in err or "login" in err.lower():
             return None, None, "Private / login needed. Add COOKIES_B64 for IG/FB."
@@ -391,7 +536,16 @@ def send_audio_file(chat_id, file_path, caption=""):
 
 def do_download(chat_id, url, quality="best", is_audio=False, is_premium=False):
     db.inc("downloads")
-    send_message(chat_id, "⏳ Downloading... I dey download file now, give me small time (Vercel fit take 10-20s).")
+    # TikTok special first - handles video, photo, live photo
+    if "tiktok.com" in url or "vm.tiktok.com" in url or "vt.tiktok.com" in url:
+        send_message(chat_id, "⏳ Downloading TikTok... checking if na video, photo or live photo...")
+        ok = handle_tiktok(chat_id, url)
+        if ok:
+            return
+        # If TikWM fails, fall through to yt-dlp, but tell user
+        send_message(chat_id, "TikTok API fail, trying yt-dlp backup...")
+    else:
+        send_message(chat_id, "⏳ Downloading... I dey download file now, give me small time (Vercel fit take 10-20s).")
     # Try yt-dlp file download first - most reliable
     fpath, title, err = download_with_ytdlp(url, quality=quality, is_audio=is_audio)
     if fpath and os.path.exists(fpath):
