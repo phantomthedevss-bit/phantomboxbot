@@ -148,15 +148,15 @@ def main_keyboard():
         [{"text": "👑 Premium / Stats", "callback_data": "menu_premium"}]
     ]}
 
-HELP_TEXT = """<b>🧰 PHANTOM BOX V2 - Full Bot</b>
+HELP_TEXT = """<b>🧰 PHANTOM BOX V5 - Max Quality</b>
 
 <b>⬇️ Downloaders:</b>
-/dl &lt;link&gt; - Download video + quality picker
+/dl &lt;link&gt; - Download max quality\n/file &lt;link&gt; - Original file, no Telegram preview compression
 /dl720 /dl360 /dl1080 &lt;link&gt; - Direct quality
 /mp3 &lt;link&gt; - Audio only
 /song &lt;name&gt; - Search song
 /ig &lt;username&gt; - IG profile + DP
-<i>Just paste any link, e go download am</i>
+<i>Just paste any link, max quality go download</i>
 
 <b>🧰 Tools:</b>
 /qr &lt;text&gt; - QR code
@@ -173,6 +173,7 @@ HELP_TEXT = """<b>🧰 PHANTOM BOX V2 - Full Bot</b>
 <b>ℹ️ Info:</b>
 /start - Menu + welcome
 /help - This menu
+/version - Show bot version
 /id - Your ID
 /info - Your profile
 /stats - Bot stats
@@ -312,6 +313,26 @@ def get_ffmpeg_location():
     except Exception:
         return None
 
+def probe_video(file_path):
+    """Read real width, height and duration with ffmpeg so Telegram shows the right size."""
+    info = {}
+    ffmpeg = get_ffmpeg_location()
+    if not ffmpeg:
+        return info
+    try:
+        r = subprocess.run([ffmpeg, "-i", file_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+        out = r.stderr or ""
+        m = re.search(r"Duration:\s*(\d+):(\d+):([\d.]+)", out)
+        if m:
+            info["duration"] = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(float(m.group(3)))
+        m = re.search(r"Stream .*Video:.*?(\d{2,5})x(\d{2,5})", out)
+        if m:
+            info["width"] = int(m.group(1))
+            info["height"] = int(m.group(2))
+    except Exception as e:
+        print("probe error:", e)
+    return info
+
 def try_cobalt(url):
     # Last fallback only. Current Cobalt API: POST / with videoQuality max.
     try:
@@ -400,7 +421,7 @@ def send_document_file(chat_id, file_path, caption=""):
         print("sendDocument file error:", e)
         return None
 
-def handle_tiktok(chat_id, url, quality="best"):
+def handle_tiktok(chat_id, url, quality="best", send_as_file=False):
     """TikTok video / photo / live photo. Pasted link and /dl always try HD first."""
     data = None
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
@@ -486,11 +507,19 @@ def handle_tiktok(chat_id, url, quality="best"):
         return False
     want_hd = str(quality) not in ("360", "480")
     if want_hd:
-        candidates = [
+        main = [
             (data.get("hdplay"), data.get("hd_size"), "HD"),
             (data.get("play"), data.get("size"), "SD"),
-            (data.get("wmplay"), data.get("wm_size"), "SD with watermark"),
         ]
+        # Same duration, so bigger file = higher bitrate. Trust bytes, not the HD label.
+        def _size_of(item):
+            try:
+                return int(item[1] or 0)
+            except Exception:
+                return 0
+        if all(_size_of(x) > 0 for x in main):
+            main.sort(key=_size_of, reverse=True)
+        candidates = main + [(data.get("wmplay"), data.get("wm_size"), "SD with watermark")]
     else:
         candidates = [
             (data.get("play"), data.get("size"), "SD"),
@@ -512,17 +541,21 @@ def handle_tiktok(chat_id, url, quality="best"):
             print(f"tiktok {label} too big for Telegram bot upload, trying next quality")
             continue
         cap = caption + f"\nQuality: {label}"
-        tried_url = False
-        if 0 < vsize <= 19 * 1024 * 1024:
-            tried_url = True
-            res = send_video_url(chat_id, video_url, cap)
-            print("sendVideo url result:", res)
-            if res and res.get("ok"):
-                return True
+        # Always download and upload the file ourselves. No send-by-URL fast path.
         fpath = download_bytes_to_tmp(video_url, "tiktok_video.mp4")
         if fpath:
             try:
-                res = send_video_file(chat_id, fpath, cap)
+                probe = probe_video(fpath)
+                size_mb = os.path.getsize(fpath) / (1024 * 1024)
+                if probe.get("width") and probe.get("height"):
+                    cap = cap + f" {probe['width']}x{probe['height']}"
+                cap = cap + f" - {size_mb:.1f}MB"
+                if send_as_file:
+                    res = send_document_file(chat_id, fpath, cap)
+                    print("sendDocument result:", res)
+                    if res and res.get("ok"):
+                        return True
+                res = send_video_file(chat_id, fpath, cap, width=probe.get("width"), height=probe.get("height"), duration=probe.get("duration"))
                 print("sendVideo file result:", res)
                 if res and res.get("ok"):
                     return True
@@ -535,32 +568,29 @@ def handle_tiktok(chat_id, url, quality="best"):
                     os.remove(fpath)
                 except Exception:
                     pass
-        if not tried_url:
-            res = send_video_url(chat_id, video_url, cap)
-            print("sendVideo url fallback result:", res)
-            if res and res.get("ok"):
-                return True
     return False
 
 
 
 def download_with_ytdlp(url, quality="best", is_audio=False):
-    """Download highest quality that fits Telegram. Pasted link = best = up to 1080p class."""
+    """Download max quality that fits Telegram. Pasted link = best = no resolution cap."""
     if yt_dlp is None:
         return None, None, "yt_dlp library not installed on Vercel"
     uid = uuid.uuid4().hex[:8]
     outtmpl = f"/tmp/{uid}.%(ext)s"
     ffmpeg = get_ffmpeg_location()
-    cap = {"360": 360, "480": 480, "720": 720, "1080": 1080}.get(str(quality), 1080)
+    cap = {"360": 360, "480": 480, "720": 720, "1080": 1080}.get(str(quality))
+    # best = highest res, then fps, then bitrate. Codec only breaks ties.
+    res_sort = f"res:{cap}" if cap else "res"
     if is_audio:
         fmt = "bestaudio[ext=m4a]/bestaudio/best"
         format_sort = ["abr", "asr"]
     elif ffmpeg:
-        fmt = "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b[ext=mp4]/b"
-        format_sort = [f"res:{cap}", "fps", "vcodec:h264", "acodec:aac", "br"]
+        fmt = "bv*+ba[ext=m4a]/bv*+ba/b"
+        format_sort = [res_sort, "fps", "vext:mp4", "br", "vcodec:h264", "acodec:aac"]
     else:
-        fmt = "b[ext=mp4]/b"
-        format_sort = [f"res:{cap}", "fps", "vcodec:h264", "br"]
+        fmt = "b/best"
+        format_sort = [res_sort, "fps", "vext:mp4", "br", "vcodec:h264"]
     ydl_opts = {
         "outtmpl": outtmpl,
         "format": fmt,
@@ -578,7 +608,6 @@ def download_with_ytdlp(url, quality="best", is_audio=False):
     }
     if ffmpeg:
         ydl_opts["ffmpeg_location"] = ffmpeg
-        ydl_opts["merge_output_format"] = "mp4"
     cookies = get_cookies_path()
     if cookies:
         ydl_opts["cookiefile"] = cookies
@@ -592,6 +621,10 @@ def download_with_ytdlp(url, quality="best", is_audio=False):
             title = (info.get("title") or "Video")[:80]
             if info.get("width") and info.get("height"):
                 title += f"\nQuality: {info['width']}x{info['height']}"
+                if info.get("fps"):
+                    title += f" {int(info['fps'])}fps"
+                if info.get("tbr"):
+                    title += f" {int(info['tbr'])}kbps"
             try:
                 fname = ydl.prepare_filename(info)
                 base = os.path.splitext(fname)[0]
@@ -635,13 +668,19 @@ def download_with_ytdlp(url, quality="best", is_audio=False):
         return None, None, err[:200]
 
 
-def send_video_file(chat_id, file_path, caption=""):
+def send_video_file(chat_id, file_path, caption="", width=None, height=None, duration=None):
     try:
         size = os.path.getsize(file_path)
-        print(f"Uploading video {file_path} size {size}")
+        print(f"Uploading video {file_path} size {size} {width}x{height}")
         with open(file_path, "rb") as f:
             files = {"video": (os.path.basename(file_path), f, "video/mp4")}
             data = {"chat_id": chat_id, "caption": caption, "supports_streaming": "true", "parse_mode": "HTML"}
+            if width:
+                data["width"] = int(width)
+            if height:
+                data["height"] = int(height)
+            if duration:
+                data["duration"] = int(duration)
             r = requests.post(f"{API}/sendVideo", data=data, files=files, timeout=60)
             print("sendVideo status:", r.status_code)
             return r.json()
@@ -660,12 +699,12 @@ def send_audio_file(chat_id, file_path, caption=""):
         print("sendAudio file error:", e)
         return None
 
-def do_download(chat_id, url, quality="best", is_audio=False, is_premium=False):
+def do_download(chat_id, url, quality="best", is_audio=False, is_premium=False, send_as_file=False):
     db.inc("downloads")
     # TikTok special first - handles video, photo, live photo
     if "tiktok.com" in url or "vm.tiktok.com" in url or "vt.tiktok.com" in url:
         send_message(chat_id, "⏳ Downloading TikTok in high quality...")
-        ok = handle_tiktok(chat_id, url, quality=quality)
+        ok = handle_tiktok(chat_id, url, quality=quality, send_as_file=send_as_file)
         if ok:
             return
         # If TikWM fails, fall through to yt-dlp, but tell user
@@ -674,12 +713,13 @@ def do_download(chat_id, url, quality="best", is_audio=False, is_premium=False):
         send_message(chat_id, "⏳ Downloading in high quality... give me small time.")
     # Try yt-dlp file download first - most reliable
     fpath, title, err = download_with_ytdlp(url, quality=quality, is_audio=is_audio)
-    if not fpath and not is_audio and str(quality) == "best" and err and "too big" in err.lower():
-        send_message(chat_id, "High quality file too big for Telegram, trying 720p...")
-        fpath, title, err = download_with_ytdlp(url, quality="720", is_audio=False)
     if not fpath and not is_audio and err and "too big" in err.lower():
-        send_message(chat_id, "Still too big, trying 480p...")
-        fpath, title, err = download_with_ytdlp(url, quality="480", is_audio=False)
+        chain = {"best": ["1080", "720", "480"], "1080": ["720", "480"], "720": ["480"]}.get(str(quality), [])
+        for q in chain:
+            send_message(chat_id, f"Max quality file too big for Telegram, trying {q}p...")
+            fpath, title, err = download_with_ytdlp(url, quality=q, is_audio=False)
+            if fpath or not (err and "too big" in err.lower()):
+                break
     if fpath and os.path.exists(fpath):
         if is_audio:
             res = send_audio_file(chat_id, fpath, esc(title))
@@ -687,16 +727,27 @@ def do_download(chat_id, url, quality="best", is_audio=False, is_premium=False):
                 # Fallback: try send as document
                 send_message(chat_id, f"Audio downloaded but Telegram reject am. File: {os.path.basename(fpath)}")
         else:
-            res = send_video_file(chat_id, fpath, esc(title))
-            if not res or not res.get("ok"):
-                # If file is image, try photo
-                if fpath.lower().endswith((".jpg", ".png", ".webp", ".jpeg")):
+            probe = probe_video(fpath)
+            size_mb = os.path.getsize(fpath) / (1024 * 1024)
+            cap = esc(title) + f" - {size_mb:.1f}MB"
+            if fpath.lower().endswith((".jpg", ".png", ".webp", ".jpeg")):
+                if send_as_file:
+                    send_document_file(chat_id, fpath, cap)
+                else:
                     with open(fpath, "rb") as ff:
                         files = {"photo": ff}
-                        data = {"chat_id": chat_id, "caption": esc(title)}
+                        data = {"chat_id": chat_id, "caption": cap, "parse_mode": "HTML"}
                         requests.post(f"{API}/sendPhoto", data=data, files=files, timeout=30)
-                else:
-                    send_message(chat_id, f"Downloaded but Telegram could not send video. Error: {res.get('description') if res else 'unknown'} - Try /dl360 for smaller file.")
+            elif send_as_file or not fpath.lower().endswith((".mp4", ".mov")):
+                res = send_document_file(chat_id, fpath, cap)
+                if not res or not res.get("ok"):
+                    send_message(chat_id, f"Downloaded but Telegram could not send file. Error: {res.get('description') if res else 'unknown'}")
+            else:
+                res = send_video_file(chat_id, fpath, cap, width=probe.get("width"), height=probe.get("height"), duration=probe.get("duration"))
+                if not res or not res.get("ok"):
+                    res = send_document_file(chat_id, fpath, cap)
+                if not res or not res.get("ok"):
+                    send_message(chat_id, f"Downloaded but Telegram could not send video. Error: {res.get('description') if res else 'unknown'} - Try /file with the same link.")
         # Cleanup
         try:
             os.remove(fpath)
@@ -776,11 +827,15 @@ def handle_message(msg):
 
     # /start
     if text.startswith("/start"):
-        send_photo_url(chat_id, WELCOME_PHOTO, f"Welcome {user.get('first_name','Bro')} 👋\n\n<b>PHANTOM BOX V2 - Full Bot</b>\nDownload from TikTok, IG, YouTube, FB, X, Reddit, Spotify + tools + admin.\n\nSend /help to see all commands.", reply_markup=main_keyboard())
+        send_photo_url(chat_id, WELCOME_PHOTO, f"Welcome {user.get('first_name','Bro')} 👋\n\n<b>PHANTOM BOX V5 - Max Quality</b>\nDownload from TikTok, IG, YouTube, FB, X, Reddit, Spotify + tools + admin.\n\nSend /help to see all commands.", reply_markup=main_keyboard())
         return
 
     if text.startswith("/help") or text.startswith("/menu"):
         send_message(chat_id, HELP_TEXT, reply_markup=main_keyboard())
+        return
+
+    if text.startswith("/version"):
+        send_message(chat_id, "<b>Phantom Box V5</b>\nMax Quality build")
         return
 
     if text.startswith("/id"):
@@ -1025,8 +1080,9 @@ def handle_message(msg):
         do_download(chat_id, url, quality=q, is_audio=False, is_premium=db.is_premium(uid))
         return
 
-    if text.startswith("/dl") or text.startswith("/mp3"):
+    if text.startswith("/dl") or text.startswith("/mp3") or text.startswith("/file"):
         is_audio = text.startswith("/mp3")
+        send_as_file = text.startswith("/file") or text.startswith("/dlfile")
         rest = text.split(maxsplit=1)[1].strip() if len(text.split(maxsplit=1)) > 1 else ""
         url = extract_first_url(rest) or rest
         if not url or not url.startswith("http"):
@@ -1034,7 +1090,7 @@ def handle_message(msg):
             return
         # FIXED: No callback picker - direct download, callback was breaking for long URLs (64 byte limit)
         # Use /dl720, /dl360, /dl1080 for quality, /dl for best
-        do_download(chat_id, url, quality="best", is_audio=is_audio, is_premium=db.is_premium(uid))
+        do_download(chat_id, url, quality="best", is_audio=is_audio, is_premium=db.is_premium(uid), send_as_file=send_as_file)
         return
 
     send_message(chat_id, "I no understand. Send /help to see all commands.")
@@ -1047,7 +1103,7 @@ def handle_callback(query):
     tg("answerCallbackQuery", {"callback_query_id": query["id"]})
 
     if data == "menu_dl":
-        send_message(chat_id, "<b>⬇️ Download Menu</b>\n/dl + link\n/dl720 /dl360 /dl1080 + link\n/mp3 + link\n/song + name\n/ig + username\n\nJust paste any link.")
+        send_message(chat_id, "<b>⬇️ Download Menu</b>\n/dl + link\n/dl720 /dl360 /dl1080 + link\n/mp3 + link\n/song + name\n/ig + username\n\nJust paste any link for max quality. /file + link for original file.")
         return
     if data == "menu_music":
         send_message(chat_id, "<b>🎵 Music</b>\n/song Asake Lonely\n/mp3 https://youtube.com/...\n/tts [lang] text for voice")
@@ -1080,7 +1136,7 @@ def handle_callback(query):
 @app.route("/api/index", methods=["GET", "POST"])
 def webhook():
     if request.method == "GET":
-        return "Phantom Box V2 is alive ✅", 200
+        return "Phantom Box V5 Max Quality is alive ✅", 200
     update = request.get_json(silent=True) or {}
     try:
         if "message" in update:

@@ -1,58 +1,73 @@
-# Phantom Box V2 - Full Bot
+# Phantom Box V5 - Max Quality
 
-Full-on Telegram Utility + Media Downloader Bot for Vercel + Webhook.
+**Version: V5**
 
-## What's New in V2
-- Quality picker: 360p / 720p / 1080p / Best / MP3 buttons
-- New cmds: /song, /ig, /apk, /sticker, /toimg, /translate, /tts with languages
-- Short with custom alias: /short link myname
-- TTS with languages: /tts fr Bonjour, /tts yo Bawo ni, up to 600 chars
-- Admin + DB: /stats, /broadcast, /ban, /unban, /premium, /unpremium, /users
-- Better design: welcome photo + inline menu
-- Cookies for IG/FB: set COOKIES_B64
-- Playlist detection
+Full Telegram Utility + Media Downloader Bot for Vercel + Webhook.
+
+## What's New in V5
+- Pasted link / `/dl`: max quality, no 1080 cap. Highest res, then fps, then bitrate. Codec only breaks ties.
+- TikTok: chooses the bigger file between `hdplay` and `play` (same duration = higher bitrate), always uploads the file itself, no send-by-URL.
+- TikTok photo and live photo posts still work.
+- Bot probes real width, height and duration and passes them to Telegram. Caption shows dimensions and MB, for example `1080x1920 - 9.4MB`.
+- If max quality is too big for Telegram: steps down 1080, then 720, then 480.
+- `/file <link>`: sends original file as document, bypassing Telegram video preview compression.
+- `/version`: shows **Phantom Box V5** inside the bot, so you can confirm the new code don deploy.
+- Tools: `/song`, `/ig`, `/apk`, `/sticker`, `/toimg`, `/translate`, `/tts`, `/qr`, `/short`, `/weather`, `/calc`, `/pass`
+- Admin + DB: `/stats`, `/broadcast`, `/ban`, `/unban`, `/premium`, `/unpremium`, `/users`
+- Cookies for IG/FB: set `COOKIES_B64`
 
 ## Commands
-- /dl <link> - Download + quality picker
-- /dl720 /dl360 /dl1080 <link> - Direct quality
-- /mp3 <link> - Audio only
-- /song <name> - Search song (iTunes preview + full via /dl)
-- /ig <username> - IG profile + DP
-- /qr, /short, /weather, /calc, /pass, /tts, /translate, /sticker, /toimg, /apk
-- /id, /info, /stats, /help
+- Just paste any link - Download max quality
+- `/dl <link>` - Download max quality
+- `/file <link>` - Original file, no Telegram preview compression
+- `/dl720 /dl360 /dl1080 <link>` - Direct quality
+- `/mp3 <link>` - Audio only
+- `/song <name>` - Search song
+- `/ig <username>` - IG profile + DP
+- `/qr`, `/short`, `/weather`, `/calc`, `/pass`, `/tts`, `/translate`, `/sticker`, `/toimg`, `/apk`
+- `/start`, `/help`, `/version`, `/id`, `/info`, `/stats`
 
 ## Deploy
 1. Upload to GitHub
 2. Vercel > New Project > Import repo
 3. Settings > Environment Variables:
-   - BOT_TOKEN = token from @BotFather (required)
-   - ADMIN_ID = your Telegram ID (get via /id) - for broadcast/ban
-   - COOKIES_B64 = base64 of cookies.txt (optional, for IG/FB private)
-   - UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN = optional, for real DB that persists. Without it, DB uses /tmp and resets on redeploy.
+   - `BOT_TOKEN` = token from @BotFather (required)
+   - `ADMIN_ID` = your Telegram ID (get via `/id`)
+   - `COOKIES_B64` = base64 of cookies.txt (optional, for IG/FB)
+   - `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` = optional, for DB that persists. Without it, DB uses /tmp and resets on redeploy.
 4. Deploy
 5. Set webhook:
-   https://api.telegram.org/botYOUR_TOKEN/setWebhook?url=https://YOUR-PROJECT.vercel.app/api/index
-6. Send /start
+   `https://api.telegram.org/botYOUR_TOKEN/setWebhook?url=https://YOUR-PROJECT.vercel.app/api/index`
+6. Send `/start`, then `/version`. E suppose show **Phantom Box V5**.
+
+## Files
+- `api/index.py` - Bot code, V5
+- `requirements.txt` - Flask, requests, yt-dlp, imageio-ffmpeg
+- `vercel.json` - Function duration 60 seconds
+- `README.md` - This file, V5
 
 ## How to get COOKIES_B64 (optional)
 - On PC, use browser extension "Get cookies.txt LOCALLY" to export cookies for instagram.com / facebook.com
-- Open terminal: base64 -w 0 cookies.txt (Linux) or certutil -encode (Windows) then copy
-- Paste as COOKIES_B64 in Vercel, redeploy
+- Open terminal: `base64 -w 0 cookies.txt` (Linux) or `certutil -encode` (Windows), then copy
+- Paste as `COOKIES_B64` in Vercel, redeploy
 
 ## How to get ADMIN_ID
-- After first deploy, send /id to bot, copy your ID, set ADMIN_ID in Vercel, redeploy.
+- After first deploy, send `/id` to bot, copy your ID, set `ADMIN_ID` in Vercel, redeploy.
 
 ## Limits
-- Telegram 50MB limit, bot uses 48MB cap. Bigger videos get direct link.
-- Vercel 30s timeout. Short Reels/TikToks best.
-- TTS max 600 chars, split into 200 char chunks.
-- Without Upstash, stats/users reset when Vercel restarts. For full persistence, create free Upstash Redis at upstash.com and add its REST URL + Token.
+- Telegram bot upload limit na 50MB. If max quality pass limit, bot steps down quality.
+- Vercel function duration na 60 seconds for this build.
+- Without Upstash, stats and users reset when Vercel restarts.
 
 ## Set BotFather Commands
 Paste this in @BotFather /setcommands:
-start - Start Phantom Box
+
+```text
+start - Start Phantom Box V5
 help - Show all commands
-dl - Download video + quality picker
+version - Show bot version
+dl - Download max quality
+file - Download original file
 mp3 - Audio only
 song - Search song
 ig - IG profile info
@@ -69,12 +84,8 @@ apk - Search app
 id - Your ID
 info - Your profile
 stats - Bot stats
+```
 
+---
 
-## V4 HQ Fix
-- Pasted link and /dl always try high quality first. No quality picker needed.
-- TikTok: requests hd=1 and uses hdplay before play. Old code used play (SD) first.
-- TikTok relative media URLs are fixed, HTML in captions is escaped, and a failed send now falls back to yt-dlp instead of stopping.
-- Other sites: yt-dlp sorts by res:1080 (1080x1920 portrait or 1920x1080 landscape). With imageio-ffmpeg it can merge best video + best audio.
-- If high quality is over Telegram limit, bot steps down to 720p, then 480p automatically.
-- Replace api/index.py, requirements.txt, and vercel.json this time.
+Made with love by Phantom the dev aka Oreoluwa
