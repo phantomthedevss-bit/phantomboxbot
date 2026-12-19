@@ -71,7 +71,10 @@ info - Your profile
 stats - Bot stats
 
 
-## V2.2 Fix - TikTok Photo / Live Photo
-- TikTok photo posts are images, not video, yt-dlp forces mp4 so it fails. Fixed with TikWM API handler.
-- Live photo = image + .mov, now handled: sends video if live, else photo.
-- /dl now checks TikTok first via TikWM, then yt-dlp backup.
+## V4 HQ Fix
+- Pasted link and /dl always try high quality first. No quality picker needed.
+- TikTok: requests hd=1 and uses hdplay before play. Old code used play (SD) first.
+- TikTok relative media URLs are fixed, HTML in captions is escaped, and a failed send now falls back to yt-dlp instead of stopping.
+- Other sites: yt-dlp sorts by res:1080 (1080x1920 portrait or 1920x1080 landscape). With imageio-ffmpeg it can merge best video + best audio.
+- If high quality is over Telegram limit, bot steps down to 720p, then 480p automatically.
+- Replace api/index.py, requirements.txt, and vercel.json this time.
