@@ -4,6 +4,8 @@ import json
 import random
 import string
 import subprocess
+import html
+import shutil
 import base64
 import uuid
 import requests
@@ -279,30 +281,102 @@ def get_cookies_path():
         return "/tmp/cookies.txt"
     return None
 
-def try_cobalt(url):
-    # Fallback: Cobalt API - works for TikTok, IG, YT, FB, X
+
+def esc(x):
+    return html.escape(str(x or ""), quote=False)
+
+def normalize_media_url(u):
+    """TikWM sometimes returns a relative path like /video/media/play/...mp4"""
+    if not u or not isinstance(u, str):
+        return ""
+    u = u.strip()
+    if u.startswith("//"):
+        return "https:" + u
+    if u.startswith("/"):
+        return "https://www.tikwm.com" + u
+    return u
+
+def extract_first_url(text):
+    m = re.search(r"https?://[^\s<>\"']+", text or "")
+    if not m:
+        return ""
+    return m.group(0).rstrip(").,!?\"'")
+
+def get_ffmpeg_location():
+    p = shutil.which("ffmpeg")
+    if p:
+        return p
     try:
-        r = requests.post("https://api.cobalt.tools/api/json", json={"url": url}, headers={"Accept": "application/json", "Content-Type": "application/json"}, timeout=15)
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+def try_cobalt(url):
+    # Last fallback only. Current Cobalt API: POST / with videoQuality max.
+    try:
+        r = requests.post(
+            "https://api.cobalt.tools/",
+            json={"url": url, "videoQuality": "max", "downloadMode": "auto"},
+            headers={"Accept": "application/json", "Content-Type": "application/json"},
+            timeout=15,
+        )
         j = r.json()
+        print("cobalt status:", j.get("status"))
         if j.get("url"):
             return j.get("url"), j.get("filename", "video")
-        if j.get("status") == "redirect":
-            return j.get("url"), "video"
+        if j.get("status") == "picker" and j.get("picker"):
+            first = j["picker"][0]
+            if first.get("url"):
+                return first.get("url"), "video"
     except Exception as e:
         print("cobalt error:", e)
     return None, None
 
-def download_bytes_to_tmp(url, name):
+def download_bytes_to_tmp(url, name, max_mb=49):
+    url = normalize_media_url(url)
+    if not url.startswith("http"):
+        print("download bytes: bad url", url)
+        return None
+    path = f"/tmp/{name}"
     try:
-        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
-        if r.status_code == 200:
-            path = f"/tmp/{name}"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+            "Referer": "https://www.tiktok.com/",
+        }
+        with requests.get(url, headers=headers, timeout=(10, 30), stream=True) as r:
+            print("media download status:", r.status_code, r.headers.get("content-type"), r.headers.get("content-length"))
+            if r.status_code != 200:
+                return None
+            ctype = (r.headers.get("content-type") or "").lower()
+            if "text/html" in ctype or "application/json" in ctype:
+                print("media download: got html/json, not media")
+                return None
+            total = 0
             with open(path, "wb") as f:
-                f.write(r.content)
+                for chunk in r.iter_content(chunk_size=262144):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_mb * 1024 * 1024:
+                        print("media download: too big", total)
+                        f.close()
+                        try:
+                            os.remove(path)
+                        except Exception:
+                            pass
+                        return None
+                    f.write(chunk)
+            if total < 512:
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+                return None
             return path
     except Exception as e:
         print("download bytes error:", e)
-    return None
+        return None
 
 def send_photo_file(chat_id, file_path, caption=""):
     try:
@@ -315,140 +389,196 @@ def send_photo_file(chat_id, file_path, caption=""):
         print("sendPhoto file error:", e)
         return None
 
-def handle_tiktok(chat_id, url):
-    """TikTok special: handles video, photo slideshow, and live photo via TikWM API"""
+def send_document_file(chat_id, file_path, caption=""):
     try:
-        # TikWM API understands TikTok photo / live photo, yt-dlp does not
-        r = requests.get(f"https://tikwm.com/api/?url={quote(url)}", headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
-        j = r.json()
-        if j.get("code") != 0 or not j.get("data"):
-            return False
-        data = j["data"]
-        title = data.get("title", "TikTok")[:80]
-        author = data.get("author", {}).get("nickname", "") if isinstance(data.get("author"), dict) else ""
-        caption = f"<b>{title}</b>\nBy: {author}" if author else f"<b>{title}</b>"
+        with open(file_path, "rb") as f:
+            files = {"document": (os.path.basename(file_path), f, "video/mp4")}
+            data = {"chat_id": chat_id, "caption": caption, "parse_mode": "HTML"}
+            r = requests.post(f"{API}/sendDocument", data=data, files=files, timeout=60)
+            return r.json()
+    except Exception as e:
+        print("sendDocument file error:", e)
+        return None
 
-        # 1. PHOTO SLIDESHOW / LIVE PHOTO - data.images exists
-        images = data.get("images", [])
-        if images and len(images) > 0:
-            print(f"TikTok photo post, {len(images)} images")
-            send_message(chat_id, f"🖼️ Photo post found ({len(images)} photos), downloading...")
-            # TikWM returns images as list of URLs, for live photo each image may have video version in same list or as dict
-            sent = 0
-            for i, img in enumerate(images[:10]):
-                # img can be string URL or dict with live_photo
-                img_url = None
-                live_url = None
-                if isinstance(img, dict):
-                    img_url = img.get("url") or img.get("image") or img.get("photo")
-                    live_url = img.get("live_photo") or img.get("video") or img.get("mp4")
-                else:
-                    img_url = img
-                # If live photo video exists, send video first
-                if live_url:
-                    # Live photo video is small .mov / .mp4
-                    fpath = download_bytes_to_tmp(live_url, f"tiktok_live_{i}.mp4")
+def handle_tiktok(chat_id, url, quality="best"):
+    """TikTok video / photo / live photo. Pasted link and /dl always try HD first."""
+    data = None
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
+    # hd=1 is what makes TikWM return hdplay. POST form first, GET as backup.
+    for attempt in ("post", "get"):
+        try:
+            if attempt == "post":
+                r = requests.post("https://www.tikwm.com/api/", data={"url": url, "hd": "1"}, headers=headers, timeout=15)
+            else:
+                r = requests.get("https://www.tikwm.com/api/", params={"url": url, "hd": "1"}, headers=headers, timeout=15)
+            j = r.json()
+            print(f"tikwm {attempt} code:", j.get("code"), "msg:", j.get("msg"))
+            if j.get("code") == 0 and j.get("data"):
+                data = j["data"]
+                break
+        except Exception as e:
+            print(f"tikwm {attempt} error:", e)
+    if not data:
+        return False
+    title = esc((data.get("title") or "TikTok")[:80])
+    author = ""
+    if isinstance(data.get("author"), dict):
+        author = esc(data["author"].get("nickname") or "")
+    caption = f"<b>{title}</b>\nBy: {author}" if author else f"<b>{title}</b>"
+    images = data.get("images") or []
+    if images:
+        print(f"TikTok photo post, {len(images)} images")
+        send_message(chat_id, f"🖼️ Photo post found ({len(images)} photos), downloading...")
+        sent = 0
+        for i, img in enumerate(images[:10]):
+            img_url = ""
+            live_url = ""
+            if isinstance(img, dict):
+                img_url = img.get("url") or img.get("image") or img.get("photo") or ""
+                live_url = img.get("live_photo") or img.get("video") or img.get("mp4") or ""
+            else:
+                img_url = img
+            img_url = normalize_media_url(img_url)
+            live_url = normalize_media_url(live_url)
+            if live_url:
+                fpath = download_bytes_to_tmp(live_url, f"tiktok_live_{i}.mp4")
+                if fpath:
+                    res = send_video_file(chat_id, fpath, caption if i == 0 else "")
+                    try:
+                        os.remove(fpath)
+                    except Exception:
+                        pass
+                    if res and res.get("ok"):
+                        sent += 1
+                        continue
+            if img_url:
+                if img_url.split("?")[0].lower().endswith((".mp4", ".mov")):
+                    fpath = download_bytes_to_tmp(img_url, f"tiktok_live_{i}.mp4")
                     if fpath:
                         res = send_video_file(chat_id, fpath, caption if i == 0 else "")
                         try:
                             os.remove(fpath)
-                        except:
+                        except Exception:
                             pass
                         if res and res.get("ok"):
                             sent += 1
                             continue
-                # Else send image
-                if img_url:
-                    # If img_url ends with .mp4 / .mov, it's actually live photo video
-                    if img_url.endswith(".mp4") or img_url.endswith(".mov") or "live" in img_url.lower():
-                        fpath = download_bytes_to_tmp(img_url, f"tiktok_live_{i}.mp4")
-                        if fpath:
-                            res = send_video_file(chat_id, fpath, caption if i == 0 else "")
-                            try:
-                                os.remove(fpath)
-                            except:
-                                pass
-                            if res and res.get("ok"):
-                                sent += 1
-                                continue
-                    fpath = download_bytes_to_tmp(img_url, f"tiktok_photo_{i}.jpg")
-                    if fpath:
-                        res = send_photo_file(chat_id, fpath, caption if i == 0 else "")
-                        try:
-                            os.remove(fpath)
-                        except:
-                            pass
-                        if res and res.get("ok"):
-                            sent += 1
-            if sent > 0:
-                # Also send music if exists
-                if data.get("music"):
+                fpath = download_bytes_to_tmp(img_url, f"tiktok_photo_{i}.jpg")
+                if fpath:
+                    res = send_photo_file(chat_id, fpath, caption if i == 0 else "")
                     try:
-                        m_url = data["music"]
-                        if isinstance(m_url, dict):
-                            m_url = m_url.get("play_url") or m_url.get("url")
-                        if m_url and isinstance(m_url, str) and m_url.startswith("http"):
-                            send_audio_url(chat_id, m_url, "TikTok Sound")
-                    except:
+                        os.remove(fpath)
+                    except Exception:
                         pass
-                return True
-            return False
-
-        # 2. VIDEO - normal TikTok video
-        video_url = data.get("play") or data.get("wmplay") or data.get("hdplay")
-        if video_url:
-            print("TikTok video via TikWM")
-            fpath = download_bytes_to_tmp(video_url, "tiktok_video.mp4")
-            if fpath:
-                res = send_video_file(chat_id, fpath, caption)
+                    if res and res.get("ok"):
+                        sent += 1
+        if sent > 0:
+            music = data.get("music")
+            if isinstance(music, dict):
+                music = music.get("play_url") or music.get("url")
+            music = normalize_media_url(music) if isinstance(music, str) else ""
+            if music.startswith("http"):
                 try:
-                    os.remove(fpath)
-                except:
+                    send_audio_url(chat_id, music, "TikTok Sound")
+                except Exception:
                     pass
-                if res and res.get("ok"):
-                    return True
-            # Fallback to URL send
-            res = send_video_url(chat_id, video_url, caption)
+            return True
+        return False
+    want_hd = str(quality) not in ("360", "480")
+    if want_hd:
+        candidates = [
+            (data.get("hdplay"), data.get("hd_size"), "HD"),
+            (data.get("play"), data.get("size"), "SD"),
+            (data.get("wmplay"), data.get("wm_size"), "SD with watermark"),
+        ]
+    else:
+        candidates = [
+            (data.get("play"), data.get("size"), "SD"),
+            (data.get("hdplay"), data.get("hd_size"), "HD"),
+            (data.get("wmplay"), data.get("wm_size"), "SD with watermark"),
+        ]
+    seen = set()
+    for raw_url, raw_size, label in candidates:
+        video_url = normalize_media_url(raw_url)
+        if not video_url or video_url in seen:
+            continue
+        seen.add(video_url)
+        try:
+            vsize = int(raw_size or 0)
+        except Exception:
+            vsize = 0
+        print(f"tiktok candidate {label} size={vsize}")
+        if vsize > 49 * 1024 * 1024:
+            print(f"tiktok {label} too big for Telegram bot upload, trying next quality")
+            continue
+        cap = caption + f"\nQuality: {label}"
+        tried_url = False
+        if 0 < vsize <= 19 * 1024 * 1024:
+            tried_url = True
+            res = send_video_url(chat_id, video_url, cap)
+            print("sendVideo url result:", res)
             if res and res.get("ok"):
                 return True
-            return True  # we tried, don't fallback to yt-dlp which will fail again
-        return False
-    except Exception as e:
-        print("TikTok handler error:", e)
-        return False
+        fpath = download_bytes_to_tmp(video_url, "tiktok_video.mp4")
+        if fpath:
+            try:
+                res = send_video_file(chat_id, fpath, cap)
+                print("sendVideo file result:", res)
+                if res and res.get("ok"):
+                    return True
+                res = send_document_file(chat_id, fpath, cap)
+                print("sendDocument result:", res)
+                if res and res.get("ok"):
+                    return True
+            finally:
+                try:
+                    os.remove(fpath)
+                except Exception:
+                    pass
+        if not tried_url:
+            res = send_video_url(chat_id, video_url, cap)
+            print("sendVideo url fallback result:", res)
+            if res and res.get("ok"):
+                return True
+    return False
+
+
 
 def download_with_ytdlp(url, quality="best", is_audio=False):
-    """Download to /tmp and return (filepath, title, error)"""
+    """Download highest quality that fits Telegram. Pasted link = best = up to 1080p class."""
     if yt_dlp is None:
         return None, None, "yt_dlp library not installed on Vercel"
     uid = uuid.uuid4().hex[:8]
     outtmpl = f"/tmp/{uid}.%(ext)s"
+    ffmpeg = get_ffmpeg_location()
+    cap = {"360": 360, "480": 480, "720": 720, "1080": 1080}.get(str(quality), 1080)
     if is_audio:
-        fmt = "bestaudio/best"
+        fmt = "bestaudio[ext=m4a]/bestaudio/best"
+        format_sort = ["abr", "asr"]
+    elif ffmpeg:
+        fmt = "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b[ext=mp4]/b"
+        format_sort = [f"res:{cap}", "fps", "vcodec:h264", "acodec:aac", "br"]
     else:
-        if quality == "360":
-            fmt = "best[height<=360][ext=mp4]/best[height<=360]/best"
-        elif quality == "480":
-            fmt = "best[height<=480][ext=mp4]/best[height<=480]/best"
-        elif quality == "720":
-            fmt = "best[height<=720][ext=mp4]/best[height<=720]/best"
-        elif quality == "1080":
-            fmt = "best[height<=1080][ext=mp4]/best[height<=1080]/best"
-        else:
-            fmt = "best[ext=mp4]/best"
+        fmt = "b[ext=mp4]/b"
+        format_sort = [f"res:{cap}", "fps", "vcodec:h264", "br"]
     ydl_opts = {
         "outtmpl": outtmpl,
         "format": fmt,
+        "format_sort": format_sort,
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "max_filesize": 45*1024*1024,
-        "socket_timeout": 20,
-        "retries": 1,
-        "merge_output_format": "mp4",
-        "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "max_filesize": 45 * 1024 * 1024,
+        "socket_timeout": 15,
+        "retries": 2,
+        "fragment_retries": 2,
+        "concurrent_fragment_downloads": 4,
+        "http_headers": {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"},
         "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
     }
+    if ffmpeg:
+        ydl_opts["ffmpeg_location"] = ffmpeg
+        ydl_opts["merge_output_format"] = "mp4"
     cookies = get_cookies_path()
     if cookies:
         ydl_opts["cookiefile"] = cookies
@@ -457,57 +587,53 @@ def download_with_ytdlp(url, quality="best", is_audio=False):
             info = ydl.extract_info(url, download=True)
             if not info:
                 return None, None, "No info returned"
-            title = info.get("title", "Video")[:80]
-            # Find downloaded file
-            # prepare_filename gives expected name
+            if "entries" in info and info["entries"]:
+                info = info["entries"][0]
+            title = (info.get("title") or "Video")[:80]
+            if info.get("width") and info.get("height"):
+                title += f"\nQuality: {info['width']}x{info['height']}"
             try:
                 fname = ydl.prepare_filename(info)
-                if os.path.exists(fname):
-                    return fname, title, None
-            except:
+                base = os.path.splitext(fname)[0]
+                for cand in (fname, base + ".mp4", base + ".mkv", base + ".webm"):
+                    if os.path.exists(cand) and os.path.getsize(cand) > 512:
+                        return cand, title, None
+            except Exception:
                 pass
-            # Search /tmp for uid
+            found = []
             for f in os.listdir("/tmp"):
-                if f.startswith(uid):
-                    return f"/tmp/{f}", title, None
-            # If info has entries (playlist), take first
-            if "entries" in info and info["entries"]:
-                first = info["entries"][0]
-                fname = ydl.prepare_filename(first)
-                if os.path.exists(fname):
-                    return fname, first.get("title", title), None
+                if f.startswith(uid) and not f.endswith((".part", ".ytdl")):
+                    found.append(f"/tmp/{f}")
+            if found:
+                found.sort(key=lambda p: os.path.getsize(p), reverse=True)
+                return found[0], title, None
             return None, title, "File not found after download - maybe too big or blocked"
     except Exception as e:
         err = str(e)
         print("yt-dlp download error:", err)
-        # Fallback: try generic best (for photo posts from IG etc where no mp4)
         if "format" in err.lower() or "not available" in err.lower():
             try:
-                print("Retrying with generic best format for photo post")
+                print("Retrying with generic best format")
                 ydl_opts2 = dict(ydl_opts)
-                ydl_opts2["format"] = "best"
+                ydl_opts2["format"] = "b/best"
                 with yt_dlp.YoutubeDL(ydl_opts2) as ydl2:
                     info2 = ydl2.extract_info(url, download=True)
-                    title2 = info2.get("title", "Post")[:80]
-                    try:
-                        fname2 = ydl2.prepare_filename(info2)
-                        if os.path.exists(fname2):
-                            return fname2, title2, None
-                    except:
-                        pass
+                    if info2 and "entries" in info2 and info2["entries"]:
+                        info2 = info2["entries"][0]
+                    title2 = (info2.get("title") or "Post")[:80]
                     for f in os.listdir("/tmp"):
-                        if f.startswith(uid):
+                        if f.startswith(uid) and not f.endswith((".part", ".ytdl")):
                             return f"/tmp/{f}", title2, None
             except Exception as e2:
                 print("generic retry failed:", e2)
-        # Clean error for user
         if "Private" in err or "login" in err.lower():
             return None, None, "Private / login needed. Add COOKIES_B64 for IG/FB."
-        if "Too large" in err or "File is larger" in err:
-            return None, None, "File too big for Telegram (45MB limit). Try /dl360 for lower quality."
+        if "Too large" in err or "larger" in err.lower() or "max-filesize" in err.lower():
+            return None, None, "File too big for Telegram (45MB limit)."
         if "Unsupported URL" in err:
             return None, None, "Unsupported URL. Try TikTok / IG Reel / YouTube link."
         return None, None, err[:200]
+
 
 def send_video_file(chat_id, file_path, caption=""):
     try:
@@ -538,30 +664,36 @@ def do_download(chat_id, url, quality="best", is_audio=False, is_premium=False):
     db.inc("downloads")
     # TikTok special first - handles video, photo, live photo
     if "tiktok.com" in url or "vm.tiktok.com" in url or "vt.tiktok.com" in url:
-        send_message(chat_id, "⏳ Downloading TikTok... checking if na video, photo or live photo...")
-        ok = handle_tiktok(chat_id, url)
+        send_message(chat_id, "⏳ Downloading TikTok in high quality...")
+        ok = handle_tiktok(chat_id, url, quality=quality)
         if ok:
             return
         # If TikWM fails, fall through to yt-dlp, but tell user
         send_message(chat_id, "TikTok API fail, trying yt-dlp backup...")
     else:
-        send_message(chat_id, "⏳ Downloading... I dey download file now, give me small time (Vercel fit take 10-20s).")
+        send_message(chat_id, "⏳ Downloading in high quality... give me small time.")
     # Try yt-dlp file download first - most reliable
     fpath, title, err = download_with_ytdlp(url, quality=quality, is_audio=is_audio)
+    if not fpath and not is_audio and str(quality) == "best" and err and "too big" in err.lower():
+        send_message(chat_id, "High quality file too big for Telegram, trying 720p...")
+        fpath, title, err = download_with_ytdlp(url, quality="720", is_audio=False)
+    if not fpath and not is_audio and err and "too big" in err.lower():
+        send_message(chat_id, "Still too big, trying 480p...")
+        fpath, title, err = download_with_ytdlp(url, quality="480", is_audio=False)
     if fpath and os.path.exists(fpath):
         if is_audio:
-            res = send_audio_file(chat_id, fpath, title)
+            res = send_audio_file(chat_id, fpath, esc(title))
             if not res or not res.get("ok"):
                 # Fallback: try send as document
                 send_message(chat_id, f"Audio downloaded but Telegram reject am. File: {os.path.basename(fpath)}")
         else:
-            res = send_video_file(chat_id, fpath, title)
+            res = send_video_file(chat_id, fpath, esc(title))
             if not res or not res.get("ok"):
                 # If file is image, try photo
                 if fpath.lower().endswith((".jpg", ".png", ".webp", ".jpeg")):
                     with open(fpath, "rb") as ff:
                         files = {"photo": ff}
-                        data = {"chat_id": chat_id, "caption": title}
+                        data = {"chat_id": chat_id, "caption": esc(title)}
                         requests.post(f"{API}/sendPhoto", data=data, files=files, timeout=30)
                 else:
                     send_message(chat_id, f"Downloaded but Telegram could not send video. Error: {res.get('description') if res else 'unknown'} - Try /dl360 for smaller file.")
@@ -577,9 +709,9 @@ def do_download(chat_id, url, quality="best", is_audio=False, is_premium=False):
     if c_url:
         send_message(chat_id, "yt-dlp fail, trying Cobalt backup...")
         if is_audio:
-            res = send_audio_url(chat_id, c_url, title or "Audio")
+            res = send_audio_url(chat_id, c_url, esc(title or "Audio"))
         else:
-            res = send_video_url(chat_id, c_url, title or "Video")
+            res = send_video_url(chat_id, c_url, esc(title or "Video"))
         if res and res.get("ok"):
             return
         send_message(chat_id, f"Cobalt link (open to download):\n{c_url}")
@@ -636,9 +768,11 @@ def handle_message(msg):
             send_message(chat_id, "Send photo with caption /sticker to make sticker.")
         return
 
-    # Just link = download with picker
-    if text.startswith("http") and not text.startswith("/"):
-        text = f"/dl {text}"
+    # Pasted link = always high quality download. Also handles share text around the link.
+    if not text.startswith("/"):
+        pasted_url = extract_first_url(text)
+        if pasted_url:
+            text = f"/dl {pasted_url}"
 
     # /start
     if text.startswith("/start"):
@@ -883,7 +1017,8 @@ def handle_message(msg):
     # Download commands with quality
     if text.startswith("/dl720") or text.startswith("/dl360") or text.startswith("/dl1080") or text.startswith("/dl480"):
         q = re.findall(r"\d+", text.split()[0])[0]
-        url = text.split(maxsplit=1)[1].strip() if len(text.split(maxsplit=1)) > 1 else ""
+        rest = text.split(maxsplit=1)[1].strip() if len(text.split(maxsplit=1)) > 1 else ""
+        url = extract_first_url(rest) or rest
         if not url.startswith("http"):
             send_message(chat_id, f"Usage: /dl{q} https://...")
             return
@@ -892,7 +1027,8 @@ def handle_message(msg):
 
     if text.startswith("/dl") or text.startswith("/mp3"):
         is_audio = text.startswith("/mp3")
-        url = text.split(maxsplit=1)[1].strip() if len(text.split(maxsplit=1)) > 1 else ""
+        rest = text.split(maxsplit=1)[1].strip() if len(text.split(maxsplit=1)) > 1 else ""
+        url = extract_first_url(rest) or rest
         if not url or not url.startswith("http"):
             send_message(chat_id, "Usage: /dl https://tiktok.com/...\nOr /mp3 https://youtube.com/...")
             return
